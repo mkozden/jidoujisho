@@ -314,7 +314,6 @@ class PlayerLocalMediaSource extends PlayerMediaSource {
         appModel.targetLanguage.languageCode,
         appModel.appLocale.languageCode,
       ],
-      cacheSeconds: 10,
       hardwareAcceleration: appModel.playerHardwareAcceleration,
       useOpenSLES: appModel.playerUseOpenSLES,
     );
