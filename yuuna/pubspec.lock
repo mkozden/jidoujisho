@@ -764,11 +764,9 @@ packages:
   flutter_vlc_player:
     dependency: "direct main"
     description:
-      path: flutter_vlc_player
-      ref: "013632b4cc591c68ced04ccc0244c2770daca633"
-      resolved-ref: "013632b4cc591c68ced04ccc0244c2770daca633"
-      url: "https://github.com/arianneorpilla/flutter_vlc_player"
-    source: git
+      path: "third_party/flutter_vlc_player"
+      relative: true
+    source: path
     version: "7.2.0"
   flutter_vlc_player_platform_interface:
     dependency: transitive

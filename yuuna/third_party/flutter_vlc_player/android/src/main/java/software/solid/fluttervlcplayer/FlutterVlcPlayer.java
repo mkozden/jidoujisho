@@ -12,6 +12,9 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Surface;
@@ -30,6 +33,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 final class FlutterVlcPlayer implements PlatformView {
 
@@ -46,12 +56,26 @@ final class FlutterVlcPlayer implements PlatformView {
     private final QueuingEventSink rendererEventSink = new QueuingEventSink();
     private final EventChannel rendererEventChannel;
     //
-    private LibVLC libVLC;
-    private MediaPlayer mediaPlayer;
+    private volatile LibVLC libVLC;
+    private volatile MediaPlayer mediaPlayer;
     private List<String> options;
     private List<RendererDiscoverer> rendererDiscoverers = new ArrayList<>();
-    private List<RendererItem> rendererItems = new ArrayList<>();
-    private boolean isDisposed = false;
+    private final List<RendererItem> rendererItems = new CopyOnWriteArrayList<>();
+    private volatile boolean isDisposed = false;
+    //
+    // libVLC calls such as stop() wait for VLC's input thread to finish. If
+    // that thread hangs (seen after seeking), calling them on the UI thread
+    // freezes the app until Android kills it. Every libVLC call goes through
+    // this thread instead, so a hang only stops this player.
+    private final ExecutorService playerThread = Executors.newSingleThreadExecutor(
+            r -> new Thread(r, "vlc-player"));
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // When the current task on playerThread started, or 0 when it is idle.
+    private volatile long playerTaskStartedAt = 0;
+    // How long the UI thread waits for a value before giving up.
+    private static final long GETTER_TIMEOUT_MS = 300;
+    // How long a task can run before getters stop waiting for it at all.
+    private static final long PLAYER_STUCK_MS = 1000;
 
     // Platform view
     @Override
@@ -63,22 +87,88 @@ final class FlutterVlcPlayer implements PlatformView {
     public void dispose() {
         if (isDisposed)
             return;
+        isDisposed = true;
         //
+        final MediaPlayer player = mediaPlayer;
+        final LibVLC vlc = libVLC;
+        mediaPlayer = null;
+        libVLC = null;
+        if (player != null) {
+            player.setEventListener(null);
+            // Views are detached on the UI thread before stopping, as VLC for
+            // Android does.
+            player.getVLCVout().detachViews();
+        }
         textureView.dispose();
         textureEntry.release();
         mediaEventChannel.setStreamHandler(null);
         rendererEventChannel.setStreamHandler(null);
-        if (mediaPlayer != null) {
-            mediaPlayer.stop();
-            mediaPlayer.getVLCVout().detachViews();
-            mediaPlayer.release();
-            mediaPlayer = null;
+        runOnPlayerThread(() -> {
+            if (player != null) {
+                player.stop();
+                player.release();
+            }
+            if (vlc != null) {
+                vlc.release();
+            }
+        });
+        playerThread.shutdown();
+    }
+
+    private void runOnPlayerThread(Runnable task) {
+        try {
+            playerThread.execute(() -> {
+                playerTaskStartedAt = SystemClock.elapsedRealtime();
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    Log.e(TAG, "VLC player call failed", t);
+                } finally {
+                    playerTaskStartedAt = 0;
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // Disposed.
         }
-        if (libVLC != null) {
-            libVLC.release();
-            libVLC = null;
+    }
+
+    private boolean isPlayerThreadStuck() {
+        long startedAt = playerTaskStartedAt;
+        return startedAt != 0
+                && SystemClock.elapsedRealtime() - startedAt > PLAYER_STUCK_MS;
+    }
+
+    /// Runs [task] on the player thread and waits briefly for its result.
+    /// Gives [fallback] if the player thread is busy for too long.
+    private <T> T callOnPlayerThread(Callable<T> task, T fallback) {
+        if (isDisposed || isPlayerThreadStuck())
+            return fallback;
+        Future<T> future;
+        try {
+            future = playerThread.submit(() -> {
+                playerTaskStartedAt = SystemClock.elapsedRealtime();
+                try {
+                    return task.call();
+                } finally {
+                    playerTaskStartedAt = 0;
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            return fallback;
         }
-        isDisposed = true;
+        try {
+            T result = future.get(GETTER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return result != null ? result : fallback;
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private void sendMediaEvent(HashMap<String, Object> eventObject) {
+        mainHandler.post(() -> {
+            if (!isDisposed)
+                sendMediaEvent(eventObject);
+        });
     }
 
     // VLC Player
@@ -135,6 +225,7 @@ final class FlutterVlcPlayer implements PlatformView {
         mediaPlayer.getVLCVout().setWindowSize(textureView.getWidth(), textureView.getHeight());
         mediaPlayer.getVLCVout().setVideoSurface(textureView.getSurfaceTexture());
         textureView.setTextureEntry(textureEntry);
+        textureView.setPlayAction(this::play);
         textureView.setMediaPlayer(mediaPlayer);
         if (options.contains("--aout=opensles")) {
             mediaPlayer.setAudioOutput("opensles");
@@ -145,490 +236,559 @@ final class FlutterVlcPlayer implements PlatformView {
                 new MediaPlayer.EventListener() {
                     @Override
                     public void onEvent(MediaPlayer.Event event) {
-                        HashMap<String, Object> eventObject = new HashMap<>();
-                        //
-                        // Current video track is only available when the media is playing
-                        int height = 0;
-                        int width = 0;
-                        Media.VideoTrack currentVideoTrack = mediaPlayer.getCurrentVideoTrack();
-                        if (currentVideoTrack != null) {
-                            height = currentVideoTrack.height;
-                            width = currentVideoTrack.width;
-                        }
-                        //
-                        switch (event.type) {
-
-                            case MediaPlayer.Event.Opening:
-                                eventObject.put("event", "opening");
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.Paused:
-                                eventObject.put("event", "paused");
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.Stopped:
-                                eventObject.put("event", "stopped");
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.Playing:
-                                eventObject.put("event", "playing");
-                                eventObject.put("height", height);
-                                eventObject.put("width", width);
-                                eventObject.put("speed", mediaPlayer.getRate());
-                                eventObject.put("duration", mediaPlayer.getLength());
-                                eventObject.put("audioTracksCount", mediaPlayer.getAudioTracksCount());
-                                eventObject.put("activeAudioTrack", mediaPlayer.getAudioTrack());
-                                eventObject.put("spuTracksCount", mediaPlayer.getSpuTracksCount());
-                                eventObject.put("activeSpuTrack", mediaPlayer.getSpuTrack());
-                                mediaEventSink.success(eventObject.clone());
-                                break;
-
-                            case MediaPlayer.Event.Vout:
-//                                mediaPlayer.getVLCVout().setWindowSize(textureView.getWidth(), textureView.getHeight());
-                                break;
-
-                            case MediaPlayer.Event.EndReached:
-                                eventObject.put("event", "ended");
-                                eventObject.put("position", mediaPlayer.getTime());
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.Buffering:
-                            case MediaPlayer.Event.TimeChanged:
-                                eventObject.put("event", "timeChanged");
-                                eventObject.put("height", height);
-                                eventObject.put("width", width);
-                                eventObject.put("speed", mediaPlayer.getRate());
-                                eventObject.put("position", mediaPlayer.getTime());
-                                eventObject.put("duration", mediaPlayer.getLength());
-                                eventObject.put("buffer", event.getBuffering());
-                                eventObject.put("audioTracksCount", mediaPlayer.getAudioTracksCount());
-                                eventObject.put("activeAudioTrack", mediaPlayer.getAudioTrack());
-                                eventObject.put("spuTracksCount", mediaPlayer.getSpuTracksCount());
-                                eventObject.put("activeSpuTrack", mediaPlayer.getSpuTrack());
-                                eventObject.put("isPlaying", mediaPlayer.isPlaying());
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.EncounteredError:
-                                //mediaEventSink.error("500", "Player State got an error.", null);
-                                eventObject.put("event", "error");
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.RecordChanged:
-                                eventObject.put("event", "recording");
-                                eventObject.put("isRecording", event.getRecording());
-                                eventObject.put("recordPath", event.getRecordPath());
-                                mediaEventSink.success(eventObject);
-                                break;
-
-                            case MediaPlayer.Event.LengthChanged:
-                            case MediaPlayer.Event.MediaChanged:
-                            case MediaPlayer.Event.ESAdded:
-                            case MediaPlayer.Event.ESDeleted:
-                            case MediaPlayer.Event.ESSelected:
-                            case MediaPlayer.Event.PausableChanged:
-                            case MediaPlayer.Event.SeekableChanged:
-                            case MediaPlayer.Event.PositionChanged:
-                            default:
-                                break;
-                        }
+                        // Reading track info waits on VLC's input lock, so
+                        // build the event off the UI thread.
+                        runOnPlayerThread(() -> handleMediaEvent(event));
                     }
                 }
         );
     }
 
-    void play() {
-        if (mediaPlayer != null) {
-            mediaPlayer.play();
+    private void handleMediaEvent(MediaPlayer.Event event) {
+        final MediaPlayer mediaPlayer = this.mediaPlayer;
+        if (mediaPlayer == null || isDisposed)
+            return;
+        HashMap<String, Object> eventObject = new HashMap<>();
+        //
+        // Current video track is only available when the media is playing
+        int height = 0;
+        int width = 0;
+        Media.VideoTrack currentVideoTrack = mediaPlayer.getCurrentVideoTrack();
+        if (currentVideoTrack != null) {
+            height = currentVideoTrack.height;
+            width = currentVideoTrack.width;
         }
+        //
+        switch (event.type) {
+
+            case MediaPlayer.Event.Opening:
+                eventObject.put("event", "opening");
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.Paused:
+                eventObject.put("event", "paused");
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.Stopped:
+                eventObject.put("event", "stopped");
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.Playing:
+                eventObject.put("event", "playing");
+                eventObject.put("height", height);
+                eventObject.put("width", width);
+                eventObject.put("speed", mediaPlayer.getRate());
+                eventObject.put("duration", mediaPlayer.getLength());
+                eventObject.put("audioTracksCount", mediaPlayer.getAudioTracksCount());
+                eventObject.put("activeAudioTrack", mediaPlayer.getAudioTrack());
+                eventObject.put("spuTracksCount", mediaPlayer.getSpuTracksCount());
+                eventObject.put("activeSpuTrack", mediaPlayer.getSpuTrack());
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.Vout:
+//                                mediaPlayer.getVLCVout().setWindowSize(textureView.getWidth(), textureView.getHeight());
+                break;
+
+            case MediaPlayer.Event.EndReached:
+                eventObject.put("event", "ended");
+                eventObject.put("position", mediaPlayer.getTime());
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.Buffering:
+            case MediaPlayer.Event.TimeChanged:
+                eventObject.put("event", "timeChanged");
+                eventObject.put("height", height);
+                eventObject.put("width", width);
+                eventObject.put("speed", mediaPlayer.getRate());
+                eventObject.put("position", mediaPlayer.getTime());
+                eventObject.put("duration", mediaPlayer.getLength());
+                eventObject.put("buffer", event.getBuffering());
+                eventObject.put("audioTracksCount", mediaPlayer.getAudioTracksCount());
+                eventObject.put("activeAudioTrack", mediaPlayer.getAudioTrack());
+                eventObject.put("spuTracksCount", mediaPlayer.getSpuTracksCount());
+                eventObject.put("activeSpuTrack", mediaPlayer.getSpuTrack());
+                eventObject.put("isPlaying", mediaPlayer.isPlaying());
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.EncounteredError:
+                //mediaEventSink.error("500", "Player State got an error.", null);
+                eventObject.put("event", "error");
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.RecordChanged:
+                eventObject.put("event", "recording");
+                eventObject.put("isRecording", event.getRecording());
+                eventObject.put("recordPath", event.getRecordPath());
+                sendMediaEvent(eventObject);
+                break;
+
+            case MediaPlayer.Event.LengthChanged:
+            case MediaPlayer.Event.MediaChanged:
+            case MediaPlayer.Event.ESAdded:
+            case MediaPlayer.Event.ESDeleted:
+            case MediaPlayer.Event.ESSelected:
+            case MediaPlayer.Event.PausableChanged:
+            case MediaPlayer.Event.SeekableChanged:
+            case MediaPlayer.Event.PositionChanged:
+            default:
+                break;
+        }
+    }
+
+    void play() {
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.play();
+        });
     }
 
     void pause() {
-        if (mediaPlayer != null) {
-            mediaPlayer.pause();
-        }
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.pause();
+        });
     }
 
     void stop() {
-        if (mediaPlayer != null) {
-            mediaPlayer.stop();
-        }
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.stop();
+        });
     }
 
     boolean isPlaying() {
-        if (mediaPlayer == null) return false;
-        return mediaPlayer.isPlaying();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer != null && mediaPlayer.isPlaying();
+        }, false);
     }
 
     boolean isSeekable() {
-        if (mediaPlayer == null) return false;
-        return mediaPlayer.isSeekable();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer != null && mediaPlayer.isSeekable();
+        }, false);
     }
 
     void setStreamUrl(String url, boolean isAssetUrl, boolean autoPlay, long hwAcc) {
-        if (mediaPlayer == null) return;
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            final LibVLC libVLC = this.libVLC;
+            if (mediaPlayer == null || libVLC == null) return;
 
-        try {
-            mediaPlayer.stop();
-            //
-            Media media;
-            if (isAssetUrl)
-                media = new Media(libVLC, context.getAssets().openFd(url));
-            else
-                media = new Media(libVLC, Uri.parse(url));
-            final HwAcc hwAccValue = HwAcc.values()[(int) hwAcc];
-            switch (hwAccValue) {
-                case DISABLED:
-                    media.setHWDecoderEnabled(false, false);
-                    break;
-                case DECODING:
-                case FULL:
-                    media.setHWDecoderEnabled(true, true);
-                    break;
-            }
-            if (hwAccValue == HwAcc.DECODING) {
-                media.addOption(":no-mediacodec-dr");
-                media.addOption(":no-omxil-dr");
-            }
-            if (options != null) {
-                for (String option: options)
-                    media.addOption(option);
-            }
-            mediaPlayer.setMedia(media);
-            media.release();
-            //
-            mediaPlayer.play();
-            if (!autoPlay) {
+            try {
                 mediaPlayer.stop();
+                //
+                Media media;
+                if (isAssetUrl)
+                    media = new Media(libVLC, context.getAssets().openFd(url));
+                else
+                    media = new Media(libVLC, Uri.parse(url));
+                final HwAcc hwAccValue = HwAcc.values()[(int) hwAcc];
+                switch (hwAccValue) {
+                    case DISABLED:
+                        media.setHWDecoderEnabled(false, false);
+                        break;
+                    case DECODING:
+                    case FULL:
+                        media.setHWDecoderEnabled(true, true);
+                        break;
+                }
+                if (hwAccValue == HwAcc.DECODING) {
+                    media.addOption(":no-mediacodec-dr");
+                    media.addOption(":no-omxil-dr");
+                }
+                if (options != null) {
+                    for (String option : options)
+                        media.addOption(option);
+                }
+                mediaPlayer.setMedia(media);
+                media.release();
+                //
+                mediaPlayer.play();
+                if (!autoPlay) {
+                    mediaPlayer.stop();
+                }
+            } catch (IOException e) {
+                log(e.getMessage());
             }
-        } catch (IOException e) {
-            log(e.getMessage());
-        }
+        });
     }
 
     void setLooping(boolean value) {
-        if (mediaPlayer != null) {
-            if (mediaPlayer.getMedia() != null)
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null && mediaPlayer.getMedia() != null)
                 mediaPlayer.getMedia().addOption(value ? "--loop" : "--no-loop");
-        }
+        });
     }
 
     void setVolume(long value) {
-        if (mediaPlayer == null) return;
-
         long bracketedValue = Math.max(0, Math.min(100, value));
-        mediaPlayer.setVolume((int) bracketedValue);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setVolume((int) bracketedValue);
+        });
     }
 
     int getVolume() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getVolume();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getVolume();
+        }, -1);
     }
 
     void setPlaybackSpeed(double value) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setRate((float) value);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setRate((float) value);
+        });
     }
 
     float getPlaybackSpeed() {
-        if (mediaPlayer == null) return -1.0f;
-
-        return mediaPlayer.getRate();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1.0f : mediaPlayer.getRate();
+        }, -1.0f);
     }
 
     void seekTo(int location) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setTime(location);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setTime(location);
+        });
     }
 
     long getPosition() {
-        if (mediaPlayer == null) return -1;
-        
-        return mediaPlayer.getTime();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1L : mediaPlayer.getTime();
+        }, -1L);
     }
 
     long getDuration() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getLength();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1L : mediaPlayer.getLength();
+        }, -1L);
     }
 
     int getSpuTracksCount() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getSpuTracksCount();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getSpuTracksCount();
+        }, -1);
     }
 
     HashMap<Integer, String> getSpuTracks() {
-        if (mediaPlayer == null) return new HashMap<Integer, String>();
-
-        MediaPlayer.TrackDescription[] spuTracks = mediaPlayer.getSpuTracks();
-        HashMap<Integer, String> subtitles = new HashMap<>();
-        if (spuTracks != null)
-            for (MediaPlayer.TrackDescription trackDescription : spuTracks) {
-                if (trackDescription.id >= 0)
-                    subtitles.put(trackDescription.id, trackDescription.name);
-            }
-        return subtitles;
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer == null) return new HashMap<Integer, String>();
+            return trackMap(mediaPlayer.getSpuTracks());
+        }, new HashMap<Integer, String>());
     }
 
     void setSpuTrack(int index) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setSpuTrack(index);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setSpuTrack(index);
+        });
     }
 
     int getSpuTrack() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getSpuTrack();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getSpuTrack();
+        }, -1);
     }
 
     void setSpuDelay(long delay) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setSpuDelay(delay);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setSpuDelay(delay);
+        });
     }
 
     long getSpuDelay() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getSpuDelay();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1L : mediaPlayer.getSpuDelay();
+        }, -1L);
     }
 
     void addSubtitleTrack(String url, boolean isSelected) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.addSlave(Media.Slave.Type.Subtitle, Uri.parse(url), isSelected);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.addSlave(Media.Slave.Type.Subtitle, Uri.parse(url), isSelected);
+        });
     }
 
     int getAudioTracksCount() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getAudioTracksCount();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getAudioTracksCount();
+        }, -1);
     }
 
     HashMap<Integer, String> getAudioTracks() {
-        if (mediaPlayer == null) return new HashMap<Integer, String>();
-
-        MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
-        HashMap<Integer, String> audios = new HashMap<>();
-        if (audioTracks != null)
-            for (MediaPlayer.TrackDescription trackDescription : audioTracks) {
-                if (trackDescription.id >= 0)
-                    audios.put(trackDescription.id, trackDescription.name);
-            }
-        return audios;
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer == null) return new HashMap<Integer, String>();
+            return trackMap(mediaPlayer.getAudioTracks());
+        }, new HashMap<Integer, String>());
     }
 
     void setAudioTrack(int index) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setAudioTrack(index);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setAudioTrack(index);
+        });
     }
 
     int getAudioTrack() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getAudioTrack();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getAudioTrack();
+        }, -1);
     }
 
     void setAudioDelay(long delay) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setAudioDelay(delay);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setAudioDelay(delay);
+        });
     }
 
     long getAudioDelay() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getAudioDelay();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1L : mediaPlayer.getAudioDelay();
+        }, -1L);
     }
 
     void addAudioTrack(String url, boolean isSelected) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.addSlave(Media.Slave.Type.Audio, Uri.parse(url), isSelected);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.addSlave(Media.Slave.Type.Audio, Uri.parse(url), isSelected);
+        });
     }
 
     int getVideoTracksCount() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getVideoTracksCount();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getVideoTracksCount();
+        }, -1);
     }
 
     HashMap<Integer, String> getVideoTracks() {
-        if (mediaPlayer == null) return new HashMap<Integer, String>();
-
-        MediaPlayer.TrackDescription[] videoTracks = mediaPlayer.getVideoTracks();
-        HashMap<Integer, String> videos = new HashMap<>();
-        if (videoTracks != null)
-            for (MediaPlayer.TrackDescription trackDescription : videoTracks) {
-                if (trackDescription.id >= 0)
-                    videos.put(trackDescription.id, trackDescription.name);
-            }
-        return videos;
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer == null) return new HashMap<Integer, String>();
+            return trackMap(mediaPlayer.getVideoTracks());
+        }, new HashMap<Integer, String>());
     }
 
     void setVideoTrack(int index) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setVideoTrack(index);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setVideoTrack(index);
+        });
     }
 
     int getVideoTrack() {
-        if (mediaPlayer == null) return -1;
-
-        return mediaPlayer.getVideoTrack();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1 : mediaPlayer.getVideoTrack();
+        }, -1);
     }
 
     void setVideoScale(float scale) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setScale(scale);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setScale(scale);
+        });
     }
 
     float getVideoScale() {
-        if (mediaPlayer == null) return -1.0f;
-
-        return mediaPlayer.getScale();
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? -1.0f : mediaPlayer.getScale();
+        }, -1.0f);
     }
 
     void setVideoAspectRatio(String aspectRatio) {
-        if (mediaPlayer == null) return;
-
-        mediaPlayer.setAspectRatio(aspectRatio);
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer != null)
+                mediaPlayer.setAspectRatio(aspectRatio);
+        });
     }
 
     String getVideoAspectRatio() {
-        if (mediaPlayer == null) return "";
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer == null ? "" : mediaPlayer.getAspectRatio();
+        }, "");
+    }
 
-        return mediaPlayer.getAspectRatio();
+    private static HashMap<Integer, String> trackMap(MediaPlayer.TrackDescription[] tracks) {
+        HashMap<Integer, String> map = new HashMap<>();
+        if (tracks != null)
+            for (MediaPlayer.TrackDescription trackDescription : tracks) {
+                if (trackDescription.id >= 0)
+                    map.put(trackDescription.id, trackDescription.name);
+            }
+        return map;
     }
 
     void startRendererScanning(String rendererService) {
-        if (libVLC == null) return;
+        runOnPlayerThread(() -> {
+            final LibVLC libVLC = this.libVLC;
+            if (libVLC == null) return;
 
-        //
-        //  android -> chromecast -> "microdns"
-        //  ios -> chromecast -> "Bonjour_renderer"
-        //
-        rendererDiscoverers = new ArrayList<>();
-        rendererItems = new ArrayList<>();
-        //
-        //todo: check for duplicates
-        RendererDiscoverer.Description[] renderers = RendererDiscoverer.list(libVLC);
-        for (RendererDiscoverer.Description renderer : renderers) {
-            RendererDiscoverer rendererDiscoverer = new RendererDiscoverer(libVLC, renderer.name);
-            try {
-                rendererDiscoverer.setEventListener(new RendererDiscoverer.EventListener() {
-                    @Override
-                    public void onEvent(RendererDiscoverer.Event event) {
-                        HashMap<String, Object> eventObject = new HashMap<>();
-                        RendererItem item = event.getItem();
-                        switch (event.type) {
-                            case RendererDiscoverer.Event.ItemAdded:
-                                rendererItems.add(item);
-                                eventObject.put("event", "attached");
-                                eventObject.put("id", item.name);
-                                eventObject.put("name", item.displayName);
-                                rendererEventSink.success(eventObject);
-                                break;
+            //
+            //  android -> chromecast -> "microdns"
+            //  ios -> chromecast -> "Bonjour_renderer"
+            //
+            rendererDiscoverers = new ArrayList<>();
+            rendererItems.clear();
+            //
+            //todo: check for duplicates
+            RendererDiscoverer.Description[] renderers = RendererDiscoverer.list(libVLC);
+            for (RendererDiscoverer.Description renderer : renderers) {
+                RendererDiscoverer rendererDiscoverer = new RendererDiscoverer(libVLC, renderer.name);
+                try {
+                    rendererDiscoverer.setEventListener(new RendererDiscoverer.EventListener() {
+                        @Override
+                        public void onEvent(RendererDiscoverer.Event event) {
+                            HashMap<String, Object> eventObject = new HashMap<>();
+                            RendererItem item = event.getItem();
+                            switch (event.type) {
+                                case RendererDiscoverer.Event.ItemAdded:
+                                    rendererItems.add(item);
+                                    eventObject.put("event", "attached");
+                                    eventObject.put("id", item.name);
+                                    eventObject.put("name", item.displayName);
+                                    sendRendererEvent(eventObject);
+                                    break;
 
-                            case RendererDiscoverer.Event.ItemDeleted:
-                                rendererItems.remove(item);
-                                eventObject.put("event", "detached");
-                                eventObject.put("id", item.name);
-                                eventObject.put("name", item.displayName);
-                                rendererEventSink.success(eventObject);
-                                break;
+                                case RendererDiscoverer.Event.ItemDeleted:
+                                    rendererItems.remove(item);
+                                    eventObject.put("event", "detached");
+                                    eventObject.put("id", item.name);
+                                    eventObject.put("name", item.displayName);
+                                    sendRendererEvent(eventObject);
+                                    break;
 
-                            default:
-                                break;
+                                default:
+                                    break;
+                            }
                         }
-                    }
-                });
-                rendererDiscoverer.start();
-                rendererDiscoverers.add(rendererDiscoverer);
-            } catch (Exception ex) {
-                rendererDiscoverer.setEventListener(null);
+                    });
+                    rendererDiscoverer.start();
+                    rendererDiscoverers.add(rendererDiscoverer);
+                } catch (Exception ex) {
+                    rendererDiscoverer.setEventListener(null);
+                }
             }
+        });
+    }
 
-        }
-
+    private void sendRendererEvent(HashMap<String, Object> eventObject) {
+        mainHandler.post(() -> {
+            if (!isDisposed)
+                rendererEventSink.success(eventObject);
+        });
     }
 
     void stopRendererScanning() {
-        if (mediaPlayer == null) return;
-
         if (isDisposed)
             return;
-        //
-        for (RendererDiscoverer rendererDiscoverer : rendererDiscoverers) {
-            rendererDiscoverer.stop();
-            rendererDiscoverer.setEventListener(null);
-        }
-        rendererDiscoverers.clear();
-        rendererItems.clear();
-        //
-        // return back to default output
-        if (mediaPlayer != null) {
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer == null) return;
+            //
+            for (RendererDiscoverer rendererDiscoverer : rendererDiscoverers) {
+                rendererDiscoverer.stop();
+                rendererDiscoverer.setEventListener(null);
+            }
+            rendererDiscoverers.clear();
+            rendererItems.clear();
+            //
+            // return back to default output
             mediaPlayer.pause();
             mediaPlayer.setRenderer(null);
             mediaPlayer.play();
-        }
+        });
     }
 
     ArrayList<String> getAvailableRendererServices() {
-        if (libVLC == null) return new ArrayList<String>();
+        return callOnPlayerThread(() -> {
+            final LibVLC libVLC = this.libVLC;
+            ArrayList<String> availableRendererServices = new ArrayList<>();
+            if (libVLC == null) return availableRendererServices;
 
-        RendererDiscoverer.Description[] renderers = RendererDiscoverer.list(libVLC);
-        ArrayList<String> availableRendererServices = new ArrayList<>();
-        for (RendererDiscoverer.Description renderer : renderers) {
-            availableRendererServices.add(renderer.name);
-        }
-        return availableRendererServices;
+            RendererDiscoverer.Description[] renderers = RendererDiscoverer.list(libVLC);
+            for (RendererDiscoverer.Description renderer : renderers) {
+                availableRendererServices.add(renderer.name);
+            }
+            return availableRendererServices;
+        }, new ArrayList<String>());
     }
 
     HashMap<String, String> getRendererDevices() {
         HashMap<String, String> renderers = new HashMap<>();
-        if (rendererItems != null)
-            for (RendererItem rendererItem : rendererItems) {
-                renderers.put(rendererItem.name, rendererItem.displayName);
-            }
+        for (RendererItem rendererItem : rendererItems) {
+            renderers.put(rendererItem.name, rendererItem.displayName);
+        }
         return renderers;
     }
 
     void castToRenderer(String rendererDevice) {
-        if (mediaPlayer == null) return;
-
-        if (isDisposed) {
+        if (isDisposed)
             return;
-        }
-        boolean isPlaying = mediaPlayer.isPlaying();
-        if (isPlaying)
-            mediaPlayer.pause();
+        runOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            if (mediaPlayer == null) return;
 
-        // if you set it to null, it will start to render normally (i.e. locally) again
-        RendererItem rendererItem = null;
-        for (RendererItem item : rendererItems) {
-            if (item.name.equals(rendererDevice)) {
-                rendererItem = item;
-                break;
+            boolean isPlaying = mediaPlayer.isPlaying();
+            if (isPlaying)
+                mediaPlayer.pause();
+
+            // if you set it to null, it will start to render normally (i.e. locally) again
+            RendererItem rendererItem = null;
+            for (RendererItem item : rendererItems) {
+                if (item.name.equals(rendererDevice)) {
+                    rendererItem = item;
+                    break;
+                }
             }
-        }
-        mediaPlayer.setRenderer(rendererItem);
+            mediaPlayer.setRenderer(rendererItem);
 
-        // start the playback
-        mediaPlayer.play();
+            // start the playback
+            mediaPlayer.play();
+        });
     }
 
     String getSnapshot() {
@@ -641,11 +801,17 @@ final class FlutterVlcPlayer implements PlatformView {
     }
 
     Boolean startRecording(String directory) {
-        return mediaPlayer.record(directory);
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer != null && mediaPlayer.record(directory);
+        }, false);
     }
 
     Boolean stopRecording() {
-        return mediaPlayer.record(null);
+        return callOnPlayerThread(() -> {
+            final MediaPlayer mediaPlayer = this.mediaPlayer;
+            return mediaPlayer != null && mediaPlayer.record(null);
+        }, false);
     }
 
     private void log(String message) {

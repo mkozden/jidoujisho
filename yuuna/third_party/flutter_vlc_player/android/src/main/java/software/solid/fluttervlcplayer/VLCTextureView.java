@@ -24,6 +24,8 @@ public class VLCTextureView extends TextureView implements TextureView.SurfaceTe
 
     private Handler mHandler;
     private Runnable mLayoutChangeRunnable = null;
+    // Resumes playback without calling libVLC on the UI thread.
+    private Runnable mPlayAction = null;
 
     public VLCTextureView(final Context context) {
         super(context);
@@ -60,6 +62,7 @@ public class VLCTextureView extends TextureView implements TextureView.SurfaceTe
         }
         mTextureEntry = null;
         mMediaPlayer = null;
+        mPlayAction = null;
         mContext = null;
     }
 
@@ -81,6 +84,10 @@ public class VLCTextureView extends TextureView implements TextureView.SurfaceTe
         if (mMediaPlayer != null) {
             mMediaPlayer.getVLCVout().attachViews(this);
         }
+    }
+
+    public void setPlayAction(Runnable playAction) {
+        mPlayAction = playAction;
     }
 
     public void setTextureEntry(TextureRegistry.SurfaceTextureEntry textureEntry) {
@@ -110,8 +117,8 @@ public class VLCTextureView extends TextureView implements TextureView.SurfaceTe
                         mMediaPlayer.getVLCVout().attachViews(this);
                     }
                     mMediaPlayer.setVideoTrackEnabled(true);
-                    if (wasPlaying) {
-                        mMediaPlayer.play();
+                    if (wasPlaying && mPlayAction != null) {
+                        mPlayAction.run();
                     }
                 }
             }
