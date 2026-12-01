@@ -5,7 +5,6 @@ import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_ffmpeg/flutter_ffmpeg.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:material_floating_search_bar/material_floating_search_bar.dart';
 import 'package:yuuna/media.dart';
 import 'package:yuuna/models.dart';
@@ -297,7 +296,7 @@ class PlayerLocalMediaSource extends PlayerMediaSource {
   ];
 
   @override
-  Future<VlcPlayerController> preparePlayerController({
+  Future<JidoujishoPlayerController> preparePlayerController({
     required AppModel appModel,
     required WidgetRef ref,
     required MediaItem item,
@@ -307,37 +306,17 @@ class PlayerLocalMediaSource extends PlayerMediaSource {
       startTime = 0;
     }
 
-    List<String> videoParams = [
-      VlcVideoOptions.dropLateFrames(true),
-      VlcVideoOptions.skipFrames(true),
-    ];
-    List<String> advancedParams = [
-      '--start-time=$startTime',
-      VlcAdvancedOptions.networkCaching(10000),
-      // The player finds and extracts subtitles itself; VLC scanning the
-      // folder for them only slows down opening the file.
-      '--no-sub-autodetect-file',
-    ];
-    List<String> soutParams = [
-      '--start-time=$startTime',
-      VlcStreamOutputOptions.soutMuxCaching(10000),
-    ];
-    List<String> audioParams = [
-      '--audio-language=${appModel.targetLanguage.languageCode},${appModel.appLocale.languageCode}',
-      '--sub-track=99999',
-      if (appModel.playerUseOpenSLES) '--aout=opensles'
-    ];
-
-    return VlcPlayerController.file(
-      File(item.mediaIdentifier),
-      hwAcc: appModel.playerHardwareAcceleration ? HwAcc.auto : HwAcc.disabled,
-      allowBackgroundPlayback: appModel.playerBackgroundPlay,
-      options: VlcPlayerOptions(
-        advanced: VlcAdvancedOptions(advancedParams),
-        audio: VlcAudioOptions(audioParams),
-        sout: VlcStreamOutputOptions(soutParams),
-        video: VlcVideoOptions(videoParams),
-      ),
+    return JidoujishoPlayerController.open(
+      dataSource: item.mediaIdentifier,
+      isFile: true,
+      start: Duration(seconds: startTime),
+      audioLanguages: [
+        appModel.targetLanguage.languageCode,
+        appModel.appLocale.languageCode,
+      ],
+      cacheSeconds: 10,
+      hardwareAcceleration: appModel.playerHardwareAcceleration,
+      useOpenSLES: appModel.playerUseOpenSLES,
     );
   }
 

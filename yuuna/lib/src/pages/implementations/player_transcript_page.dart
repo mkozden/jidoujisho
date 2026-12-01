@@ -4,7 +4,6 @@ import 'dart:math';
 import 'package:change_notifier_builder/change_notifier_builder.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:material_floating_search_bar/material_floating_search_bar.dart';
@@ -62,7 +61,7 @@ class PlayerTranscriptPage extends BaseSourcePage {
   final SubtitleOptions subtitleOptions;
 
   /// Controller for the player.
-  final VlcPlayerController controller;
+  final JidoujishoPlayerController controller;
 
   /// Notifier for whether or not the player is playing.
   final ValueNotifier<bool> playingNotifier;
@@ -446,11 +445,7 @@ class _PlayerTranscriptPageState
                 icon: Icons.replay,
                 onTap: () async {
                   widget.autoPauseNotifier.value = null;
-                  await widget.controller.stop();
-                  await widget.controller.play();
-                  await Future.delayed(const Duration(seconds: 2), () async {
-                    await widget.controller.seekTo(Duration.zero);
-                  });
+                  await widget.controller.replay();
                 },
               );
             }

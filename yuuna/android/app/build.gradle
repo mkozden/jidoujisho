@@ -75,7 +75,7 @@ android {
         }
         manifestPlaceholders += [appLabel: devBuild ? "jidoujisho dev" : sideBySide ? "jidoujisho+" : "jidoujisho"]
 
-        // Plugins such as VLC and FFmpeg ship native libraries for every ABI.
+        // Plugins such as mpv (media_kit) and FFmpeg ship native libraries for every ABI.
         // Only package the ABIs Flutter builds for (--target-platform); ABI
         // splits (--split-per-abi) already filter them and conflict with this.
         def targetPlatforms = project.findProperty('target-platform')

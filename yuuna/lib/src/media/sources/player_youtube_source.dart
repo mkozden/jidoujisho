@@ -2,7 +2,6 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:infinite_scroll_pagination/infinite_scroll_pagination.dart';
 import 'package:material_floating_search_bar/material_floating_search_bar.dart';
 import 'package:subtitle/subtitle.dart';
@@ -338,7 +337,7 @@ class PlayerYoutubeSource extends PlayerMediaSource {
   }
 
   @override
-  Future<VlcPlayerController> preparePlayerController({
+  Future<JidoujishoPlayerController> preparePlayerController({
     required AppModel appModel,
     required WidgetRef ref,
     required MediaItem item,
@@ -351,34 +350,14 @@ class PlayerYoutubeSource extends PlayerMediaSource {
       startTime = 0;
     }
 
-    List<String> videoParams = [
-      VlcVideoOptions.dropLateFrames(true),
-      VlcVideoOptions.skipFrames(true),
-    ];
-    List<String> advancedParams = [
-      '--start-time=$startTime',
-      VlcAdvancedOptions.networkCaching(20000),
-    ];
-    List<String> soutParams = [
-      '--start-time=$startTime',
-      VlcStreamOutputOptions.soutMuxCaching(20000),
-    ];
-    List<String> audioParams = [
-      '--input-slave=$audioUrl',
-      '--sub-track=99999',
-      if (appModel.playerUseOpenSLES) '--aout=opensles',
-    ];
-
-    return VlcPlayerController.network(
-      dataSource,
-      hwAcc: appModel.playerHardwareAcceleration ? HwAcc.auto : HwAcc.disabled,
-      allowBackgroundPlayback: appModel.playerBackgroundPlay,
-      options: VlcPlayerOptions(
-        advanced: VlcAdvancedOptions(advancedParams),
-        audio: VlcAudioOptions(audioParams),
-        sout: VlcStreamOutputOptions(soutParams),
-        video: VlcVideoOptions(videoParams),
-      ),
+    return JidoujishoPlayerController.open(
+      dataSource: dataSource,
+      isFile: false,
+      start: Duration(seconds: startTime),
+      externalAudioUrl: audioUrl,
+      cacheSeconds: 20,
+      hardwareAcceleration: appModel.playerHardwareAcceleration,
+      useOpenSLES: appModel.playerUseOpenSLES,
     );
   }
 
