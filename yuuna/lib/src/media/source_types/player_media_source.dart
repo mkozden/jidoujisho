@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_ffmpeg/flutter_ffmpeg.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:intl/intl.dart';
 import 'package:material_floating_search_bar/material_floating_search_bar.dart';
@@ -53,7 +52,7 @@ abstract class PlayerMediaSource extends MediaSource {
   }) async {}
 
   /// Get the player controller to be used when a media item is loaded up,
-  Future<VlcPlayerController> preparePlayerController({
+  Future<JidoujishoPlayerController> preparePlayerController({
     required AppModel appModel,
     required WidgetRef ref,
     required MediaItem item,
@@ -154,7 +153,7 @@ abstract class PlayerMediaSource extends MediaSource {
       int msMean = ((msStart + msEnd) / 2).floor();
       Duration currentTime = Duration(milliseconds: msMean);
 
-      VlcPlayerController playerController = appModel.currentPlayerController!;
+      JidoujishoPlayerController playerController = appModel.currentPlayerController!;
       if (useCurrentTime) {
         currentTime = Duration(
             milliseconds: playerController.value.position.inMilliseconds);
@@ -225,7 +224,7 @@ abstract class PlayerMediaSource extends MediaSource {
     String timeStart = '';
     String timeEnd = '';
 
-    VlcPlayerController playerController = appModel.currentPlayerController!;
+    JidoujishoPlayerController playerController = appModel.currentPlayerController!;
     Map<int, String> embeddedTracks = await playerController.getAudioTracks();
 
     int audioIndex = await playerController.getAudioTrack() ?? 0;

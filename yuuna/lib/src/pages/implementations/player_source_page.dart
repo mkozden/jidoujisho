@@ -10,16 +10,17 @@ import 'package:filesystem_picker/filesystem_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:media_kit_video/media_kit_video.dart'
+    show NoVideoControls, SubtitleViewConfiguration, Video;
 import 'package:multi_value_listenable_builder/multi_value_listenable_builder.dart';
 import 'package:receive_intent/receive_intent.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:spaces/spaces.dart';
 import 'package:subtitle/subtitle.dart';
 import 'package:wakelock/wakelock.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart' hide Video;
 import 'package:yuuna/creator.dart';
 import 'package:yuuna/media.dart';
 import 'package:yuuna/pages.dart';
@@ -49,7 +50,7 @@ class PlayerSourcePage extends BaseSourcePage {
 
 class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
-  late final VlcPlayerController _playerController;
+  late final JidoujishoPlayerController _playerController;
   late SubtitleItem _subtitleItem;
   late SubtitleItem _emptySubtitleItem;
   late List<SubtitleItem> _subtitleItems;
@@ -85,8 +86,6 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
   StreamSubscription<Duration>? _seekSubscription;
   StreamSubscription<void>? _rewindSubscription;
   StreamSubscription<void>? _fastForwardSubscription;
-
-  Timer? _notPlayingTimer;
 
   @override
   void initState() {
@@ -233,8 +232,6 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
   late final AudioSession _session;
 
-  Duration? _bufferingDuration;
-
   /// Whether [initialisePlayer] has started.
   bool _playerInitialising = false;
 
@@ -272,12 +269,6 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
       return;
     }
     _playerInitialising = true;
-
-    // Wait for the page transition to end before creating the player. The
-    // VLC view created during the transition loses contact with the
-    // controller: commands still reach VLC, but its events and replies stop,
-    // so the play icon, position, seeking and the transcript break.
-    await Future.delayed(const Duration(seconds: 1), () {});
 
     appModel.currentMediaPauseStream.listen((event) {
       dialogSmartPause();
@@ -365,7 +356,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
       }
     }
 
-    _playerController = futures.elementAt(0) as VlcPlayerController;
+    _playerController = futures.elementAt(0) as JidoujishoPlayerController;
     _subtitleItems = futures.elementAt(1) as List<SubtitleItem>;
     _transcriptBackgroundNotifier.value = appModel.isTranscriptOpaque;
 
@@ -602,20 +593,8 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
         setState(() {});
       }
 
-      if (_playingNotifier.value) {
-        if (_notPlayingTimer == null) {
-          _bufferingDuration = _positionNotifier.value;
-        }
-        _notPlayingTimer ??= Timer(const Duration(milliseconds: 1000), () {
-          _bufferingNotifier.value =
-              _bufferingDuration == _positionNotifier.value;
-          _notPlayingTimer?.cancel();
-          _notPlayingTimer = null;
-        });
-      } else {
-        _bufferingNotifier.value = false;
-        _bufferingDuration = null;
-      }
+      _bufferingNotifier.value =
+          _playingNotifier.value && _playerController.value.isBuffering;
 
       Subtitle? newSubtitle = _subtitleItem.controller
           .durationSearch(_positionNotifier.value + subtitleDelay);
@@ -768,8 +747,8 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
       ValueNotifier<Subtitle?>(null);
 
   /// This prepares the subtitles included with the video for use.
-  void initialiseEmbeddedSubtitles(VlcPlayerController controller) async {
-    if (controller.dataSourceType != DataSourceType.file || _disposed) {
+  void initialiseEmbeddedSubtitles(JidoujishoPlayerController controller) async {
+    if (!controller.isFile || _disposed) {
       return;
     }
     appModel.isProcessingEmbeddedSubtitles = true;
@@ -931,21 +910,16 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
       height: double.maxFinite,
       width: double.maxFinite,
       color: Colors.black,
-      child: Center(
-        child: Transform.scale(
-          scale: appModel.isStretchToFill
-              ? max(_playerController.value.aspectRatio,
-                      MediaQuery.of(context).size.aspectRatio) /
-                  min(_playerController.value.aspectRatio,
-                      MediaQuery.of(context).size.aspectRatio)
-              : 1,
-          child: VlcPlayer(
-            controller: _playerController,
-            aspectRatio: _playerController.value.aspectRatio,
-            placeholder: buildLoading(),
-            virtualDisplay: false,
-          ),
-        ),
+      child: Video(
+        controller: _playerController.videoController,
+        controls: NoVideoControls,
+        fit: appModel.isStretchToFill ? BoxFit.cover : BoxFit.contain,
+        // The app manages the wakelock and background playback itself, and
+        // draws its own subtitles.
+        wakelock: false,
+        pauseUponEnteringBackgroundMode: !appModel.playerBackgroundPlay,
+        subtitleViewConfiguration:
+            const SubtitleViewConfiguration(visible: false),
       ),
     );
   }
@@ -2772,18 +2746,13 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
         _playPauseAnimationController.forward();
 
         if (isFinished) {
-          await _playerController.stop();
-          await _playerController.play();
-          _session.setActive(true);
-          await Future.delayed(const Duration(seconds: 2), () async {
-            _menuHideTimer?.cancel();
-            _isMenuHidden.value = true;
+          _menuHideTimer?.cancel();
+          _isMenuHidden.value = true;
+          _autoPauseNotifier.value = null;
+          _autoPauseMemory = null;
 
-            await _playerController.seekTo(Duration.zero);
-            _autoPauseNotifier.value = null;
-            _autoPauseMemory = null;
-            _bufferingNotifier.value = true;
-          });
+          await _playerController.replay();
+          _session.setActive(true);
         } else {
           _menuHideTimer?.cancel();
           _isMenuHidden.value = true;

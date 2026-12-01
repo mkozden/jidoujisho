@@ -4,7 +4,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:material_floating_search_bar/material_floating_search_bar.dart';
@@ -132,42 +131,22 @@ class PlayerNetworkStreamSource extends PlayerMediaSource {
   }
 
   @override
-  Future<VlcPlayerController> preparePlayerController({
+  Future<JidoujishoPlayerController> preparePlayerController({
     required AppModel appModel,
     required WidgetRef ref,
     required MediaItem item,
   }) async {
-    String dataSource = item.mediaIdentifier;
-    int startTime = item.position;
-
-    List<String> videoParams = [
-      VlcVideoOptions.dropLateFrames(true),
-      VlcVideoOptions.skipFrames(true),
-    ];
-    List<String> advancedParams = [
-      '--start-time=$startTime',
-      VlcAdvancedOptions.networkCaching(20000),
-    ];
-    List<String> soutParams = [
-      '--start-time=$startTime',
-      VlcStreamOutputOptions.soutMuxCaching(20000),
-    ];
-    List<String> audioParams = [
-      '--audio-language=${appModel.targetLanguage.languageCode},${appModel.appLocale.languageCode}',
-      '--sub-track=99999',
-      if (appModel.playerUseOpenSLES) '--aout=opensles',
-    ];
-
-    return VlcPlayerController.network(
-      dataSource,
-      hwAcc: appModel.playerHardwareAcceleration ? HwAcc.auto : HwAcc.disabled,
-      allowBackgroundPlayback: appModel.playerBackgroundPlay,
-      options: VlcPlayerOptions(
-        advanced: VlcAdvancedOptions(advancedParams),
-        audio: VlcAudioOptions(audioParams),
-        sout: VlcStreamOutputOptions(soutParams),
-        video: VlcVideoOptions(videoParams),
-      ),
+    return JidoujishoPlayerController.open(
+      dataSource: item.mediaIdentifier,
+      isFile: false,
+      start: Duration(seconds: item.position),
+      audioLanguages: [
+        appModel.targetLanguage.languageCode,
+        appModel.appLocale.languageCode,
+      ],
+      cacheSeconds: 20,
+      hardwareAcceleration: appModel.playerHardwareAcceleration,
+      useOpenSLES: appModel.playerUseOpenSLES,
     );
   }
 

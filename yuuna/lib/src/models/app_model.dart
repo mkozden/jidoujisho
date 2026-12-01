@@ -19,7 +19,6 @@ import 'package:flutter_charset_detector/flutter_charset_detector.dart';
 import 'package:flutter_exit_app/flutter_exit_app.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:isar/isar.dart';
@@ -623,7 +622,7 @@ class AppModel with ChangeNotifier {
   /// cursed. Need to extract this to its own Provider at some point.
 
   /// Current player controller.
-  VlcPlayerController? currentPlayerController;
+  JidoujishoPlayerController? currentPlayerController;
 
   /// Current subtitle.
   ValueNotifier<Subtitle?> get currentSubtitle => _currentSubtitle;

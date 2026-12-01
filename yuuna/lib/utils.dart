@@ -24,7 +24,7 @@ export 'src/utils/converters/media_item_converter.dart';
 
 export 'src/utils/player/ffmpeg_queue.dart';
 export 'src/utils/player/subtitle_utils.dart';
-export 'src/utils/player/player_payload.dart';
+export 'src/utils/player/jidoujisho_player_controller.dart';
 export 'src/utils/player/blur_options.dart';
 export 'src/utils/player/subtitle_options.dart';
 export 'src/utils/player/subtitle_ruby.dart';
