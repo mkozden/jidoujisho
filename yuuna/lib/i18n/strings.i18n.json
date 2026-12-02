@@ -431,6 +431,7 @@
     "playback_auto_pause": "Subtitle Pause Playback Mode",
     "player_hardware_acceleration": "Hardware acceleration",
     "player_use_opensles": "OpenSL ES audio",
+    "player_show_diagnostics": "Show playback diagnostics",
     "go_forward": "Go Forward",
     "browse": "Browse",
     "bookmark": "Bookmark",

@@ -3412,6 +3412,25 @@ class AppModel with ChangeNotifier {
     await _preferences.put('player_use_opensles', value);
   }
 
+  /// Whether the player shows what mpv is doing, for tracking down playback
+  /// problems.
+  bool get playerShowDiagnostics {
+    return _preferences.get('player_show_diagnostics', defaultValue: false);
+  }
+
+  /// Set whether the player shows playback diagnostics.
+  void setPlayerShowDiagnostics({required bool value}) async {
+    await _preferences.put('player_show_diagnostics', value);
+    _playerDiagnosticsController.add(value);
+  }
+
+  /// Allows the player screen to show or hide diagnostics as they are
+  /// toggled.
+  Stream<bool> get playerDiagnosticsStream =>
+      _playerDiagnosticsController.stream;
+  final StreamController<bool> _playerDiagnosticsController =
+      StreamController.broadcast();
+
   /// Allows the player screen to listen to play/pause changes.
   Stream<void> get playStream => _playStreamController.stream;
   final StreamController<void> _playStreamController =

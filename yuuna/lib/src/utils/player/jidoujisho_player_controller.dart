@@ -198,7 +198,7 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
     ]);
   }
 
-  /// Diagnostics for tracking down playback problems, shown in dev builds.
+  /// Diagnostics for tracking down playback problems.
   DateTime? _lastPositionEvent;
   DateTime? _lastSeekSent;
   DateTime? _lastSeekReturned;
@@ -220,7 +220,7 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
     return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
   }
 
-  /// A few lines describing what mpv is doing, for dev builds.
+  /// A few lines describing what mpv is doing, for the diagnostics overlay.
   Future<String> debugSummary() async {
     if (_disposed) {
       return '';

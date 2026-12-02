@@ -15,7 +15,6 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:media_kit_video/media_kit_video.dart'
     show NoVideoControls, SubtitleViewConfiguration, Video;
 import 'package:multi_value_listenable_builder/multi_value_listenable_builder.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_intent/receive_intent.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:spaces/spaces.dart';
@@ -118,6 +117,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
     WidgetsBinding.instance.removeObserver(this);
 
     _debugTimer?.cancel();
+    _diagnosticsSubscription?.cancel();
     _playerController.dispose();
 
     super.dispose();
@@ -554,17 +554,11 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     _playerController.addListener(listener);
 
-    // Dev builds show what mpv is doing, to track down playback problems.
-    PackageInfo packageInfo = await PackageInfo.fromPlatform();
-    if (packageInfo.packageName.endsWith('.dev') && !_disposed) {
-      _debugTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
-        if (_disposed) {
-          return;
-        }
-        String summary = await _playerController.debugSummary();
-        _debugText.value = [summary, ..._debugMarks].join('\n');
-      });
-    }
+    // Diagnostics ask mpv for its state every second, so they only run
+    // while shown. Everything else they show is recorded as it happens.
+    _setDiagnosticsShown(appModel.playerShowDiagnostics);
+    _diagnosticsSubscription =
+        appModel.playerDiagnosticsStream.listen(_setDiagnosticsShown);
 
     startHideTimer();
 
@@ -576,10 +570,32 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
   double _lastAspectRatio = 1;
 
   Timer? _debugTimer;
+  StreamSubscription<bool>? _diagnosticsSubscription;
+
+  void _setDiagnosticsShown(bool shown) {
+    _debugTimer?.cancel();
+    _debugTimer = null;
+    if (!shown || _disposed) {
+      _debugText.value = '';
+      return;
+    }
+    Future<void> refresh() async {
+      if (_disposed || _debugTimer == null) {
+        return;
+      }
+      String summary = await _playerController.debugSummary();
+      if (_debugTimer != null) {
+        _debugText.value = [summary, ..._debugMarks].join('\n');
+      }
+    }
+
+    _debugTimer = Timer.periodic(const Duration(seconds: 1), (_) => refresh());
+    refresh();
+  }
   final ValueNotifier<String> _debugText = ValueNotifier<String>('');
   final List<String> _debugMarks = [];
 
-  /// Notes how far an action got, for the dev build diagnostics.
+  /// Notes how far an action got, for the playback diagnostics.
   void _mark(String step) {
     DateTime now = DateTime.now();
     String two(int n) => n.toString().padLeft(2, '0');
@@ -590,7 +606,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
     }
   }
 
-  /// Diagnostics shown over the player in dev builds.
+  /// Diagnostics shown over the player when turned on in the settings.
   Widget buildDebugOverlay() {
     return Positioned(
       top: 0,

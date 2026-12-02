@@ -1,7 +1,7 @@
 /// Generated file. Do not edit.
 ///
 /// Locales: 1
-/// Strings: 417
+/// Strings: 418
 ///
 /// Built on 2026-11-23 at 15:39 UTC
 
@@ -542,6 +542,7 @@ class _StringsEn implements BaseTranslations<AppLocale, _StringsEn> {
 	String get playback_auto_pause => 'Subtitle Pause Playback Mode';
 	String get player_hardware_acceleration => 'Hardware acceleration';
 	String get player_use_opensles => 'OpenSL ES audio';
+	String get player_show_diagnostics => 'Show playback diagnostics';
 	String get go_forward => 'Go Forward';
 	String get browse => 'Browse';
 	String get bookmark => 'Bookmark';
@@ -997,6 +998,7 @@ extension on _StringsEn {
 			case 'playback_auto_pause': return 'Subtitle Pause Playback Mode';
 			case 'player_hardware_acceleration': return 'Hardware acceleration';
 			case 'player_use_opensles': return 'OpenSL ES audio';
+			case 'player_show_diagnostics': return 'Show playback diagnostics';
 			case 'go_forward': return 'Go Forward';
 			case 'browse': return 'Browse';
 			case 'bookmark': return 'Bookmark';
