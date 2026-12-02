@@ -116,6 +116,8 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     WidgetsBinding.instance.removeObserver(this);
 
+    _debugTimer?.cancel();
+    _diagnosticsSubscription?.cancel();
     _playerController.dispose();
 
     super.dispose();
@@ -552,6 +554,12 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     _playerController.addListener(listener);
 
+    // Diagnostics ask mpv for its state every second, so they only run
+    // while shown. Everything else they show is recorded as it happens.
+    _setDiagnosticsShown(appModel.playerShowDiagnostics);
+    _diagnosticsSubscription =
+        appModel.playerDiagnosticsStream.listen(_setDiagnosticsShown);
+
     startHideTimer();
 
     Future.delayed(const Duration(seconds: 3), () {
@@ -560,6 +568,75 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
   }
 
   double _lastAspectRatio = 1;
+
+  Timer? _debugTimer;
+  StreamSubscription<bool>? _diagnosticsSubscription;
+
+  void _setDiagnosticsShown(bool shown) {
+    _debugTimer?.cancel();
+    _debugTimer = null;
+    if (!shown || _disposed) {
+      _debugText.value = '';
+      return;
+    }
+    Future<void> refresh() async {
+      if (_disposed || _debugTimer == null) {
+        return;
+      }
+      String summary = await _playerController.debugSummary();
+      if (_debugTimer != null) {
+        _debugText.value = [summary, ..._debugMarks].join('\n');
+      }
+    }
+
+    _debugTimer = Timer.periodic(const Duration(seconds: 1), (_) => refresh());
+    refresh();
+  }
+  final ValueNotifier<String> _debugText = ValueNotifier<String>('');
+  final List<String> _debugMarks = [];
+
+  /// Notes how far an action got, for the playback diagnostics.
+  void _mark(String step) {
+    DateTime now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    _debugMarks.add('${two(now.hour)}:${two(now.minute)}:${two(now.second)} '
+        '$step');
+    if (_debugMarks.length > 5) {
+      _debugMarks.removeAt(0);
+    }
+  }
+
+  /// Diagnostics shown over the player when turned on in the settings.
+  Widget buildDebugOverlay() {
+    return Positioned(
+      top: 0,
+      left: 0,
+      child: IgnorePointer(
+        child: SafeArea(
+          child: ValueListenableBuilder<String>(
+            valueListenable: _debugText,
+            builder: (context, text, _) {
+              if (text.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return Container(
+                color: Colors.black54,
+                padding: const EdgeInsets.all(4),
+                child: Text(
+                  text,
+                  style: const TextStyle(
+                    color: Colors.greenAccent,
+                    fontSize: 10,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
 
   Subtitle? _autoPauseMemory;
   bool _lastPlayingState = true;
@@ -899,6 +976,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
                 ),
         ),
         buildTranscriptCover(),
+        buildDebugOverlay(),
       ],
     );
   }
@@ -992,6 +1070,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
   Future<void> repeatCurrentSubtitle() async {
     Subtitle? nearestSubtitle = getNearestSubtitle();
+    _mark('repeat subtitle: ${nearestSubtitle?.index}');
 
     _listeningSubtitle.value = nearestSubtitle;
 
@@ -1002,6 +1081,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
   }
 
   Future<void> openTranscript() async {
+    _mark('transcript: start');
     clearDictionaryResult();
 
     bool exporting = false;
@@ -1009,8 +1089,10 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
     if (!appModel.isTranscriptPlayerMode) {
       await dialogSmartPause();
     }
+    _mark('transcript: paused');
 
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    _mark('transcript: system UI set');
     await Future.delayed(const Duration(milliseconds: 5), () {});
 
     _transcriptOpenNotifier.value = true;
@@ -1020,6 +1102,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     try {
       await appModel.temporarilyDisableStatusBarHiding(action: () async {
+        _mark('transcript: pushing page');
         await Navigator.push(
           context,
           PageRouteBuilder(

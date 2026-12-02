@@ -89,7 +89,9 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
     String? externalAudioUrl,
     int cacheSeconds = 10,
   }) async {
-    Player player = Player();
+    Player player = Player(
+      configuration: const PlayerConfiguration(logLevel: MPVLogLevel.warn),
+    );
     VideoController videoController = VideoController(
       player,
       configuration: VideoControllerConfiguration(
@@ -160,6 +162,7 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
     _subscriptions.addAll([
       stream.position.listen((position) {
         DateTime now = DateTime.now();
+        _lastPositionEvent = now;
         if (now.difference(_lastPositionUpdate) < _positionInterval) {
           return;
         }
@@ -187,8 +190,71 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
       stream.tracks.listen((_) => _checkInitialized()),
       stream.error.listen((error) {
         debugPrint('mpv: $error');
+        _addLog('error: $error');
+      }),
+      stream.log.listen((log) {
+        _addLog('${log.level} ${log.prefix}: ${log.text.trim()}');
       }),
     ]);
+  }
+
+  /// Diagnostics for tracking down playback problems.
+  DateTime? _lastPositionEvent;
+  DateTime? _lastSeekSent;
+  DateTime? _lastSeekReturned;
+  Duration? _lastSeekTarget;
+  final List<String> _recentLogs = [];
+
+  void _addLog(String line) {
+    _recentLogs.add('${_clock(DateTime.now())} $line');
+    if (_recentLogs.length > 6) {
+      _recentLogs.removeAt(0);
+    }
+  }
+
+  static String _clock(DateTime? time) {
+    if (time == null) {
+      return '-';
+    }
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+  }
+
+  /// A few lines describing what mpv is doing, for the diagnostics overlay.
+  Future<String> debugSummary() async {
+    if (_disposed) {
+      return '';
+    }
+    List<String> lines = [];
+    if (player.platform is NativePlayer) {
+      NativePlayer native = player.platform as NativePlayer;
+      Future<String> get(String name) async {
+        try {
+          return await native
+              .getProperty(name)
+              .timeout(const Duration(milliseconds: 500));
+        } catch (e) {
+          return e is TimeoutException ? 'TIMEOUT' : '?';
+        }
+      }
+
+      lines.add('mpv pos ${await get('time-pos')} '
+          'pause ${await get('pause')} '
+          'seeking ${await get('seeking')} '
+          'idle ${await get('core-idle')}');
+      lines.add('cache-wait ${await get('paused-for-cache')} '
+          'hwdec ${await get('hwdec-current')} '
+          'eof ${await get('eof-reached')}');
+    }
+    lines.add('app pos ${value.position.inSeconds}s '
+        'playing ${value.isPlaying} buffering ${value.isBuffering}');
+    lines.add('last pos event ${_clock(_lastPositionEvent)}  '
+        'now ${_clock(DateTime.now())}');
+    lines.add('seek to ${_lastSeekTarget?.inSeconds ?? '-'}s '
+        'sent ${_clock(_lastSeekSent)} '
+        'returned ${_clock(_lastSeekReturned)}');
+    lines.addAll(_recentLogs);
+    return lines.join('\n');
   }
 
   void _update(JidoujishoPlayerValue newValue) {
@@ -277,7 +343,25 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
       position = Duration.zero;
     }
     _update(value.copyWith(position: position, isEnded: false));
-    await player.seek(position);
+
+    // media_kit 1.1.11 runs Player.seek in a newly spawned isolate and
+    // holds the player's lock until it returns. After the app has been in
+    // the background for a while that isolate can stop returning, which
+    // breaks seeking, and every call queued behind it such as pause, until
+    // the app restarts. Setting time-pos seeks on the calling isolate, the
+    // same way play and pause already work.
+    _lastSeekTarget = position;
+    _lastSeekSent = DateTime.now();
+    _lastSeekReturned = null;
+    if (player.platform is NativePlayer) {
+      await (player.platform as NativePlayer).setProperty(
+        'time-pos',
+        (position.inMilliseconds / 1000).toStringAsFixed(3),
+      );
+    } else {
+      await player.seek(position);
+    }
+    _lastSeekReturned = DateTime.now();
   }
 
   /// Go to [milliseconds] from the start.

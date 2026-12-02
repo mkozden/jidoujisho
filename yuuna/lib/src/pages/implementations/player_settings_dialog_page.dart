@@ -61,6 +61,7 @@ class _DictionaryDialogPageState extends BasePageState {
             children: [
               buildHardwareAccelerationSwitch(),
               buildOpenSLESSwitch(),
+              buildDiagnosticsSwitch(),
               buildBackgroundPlaySwitch(),
               buildShowNotificationsSwitch(),
               const Space.small(),
@@ -165,6 +166,31 @@ class _DictionaryDialogPageState extends BasePageState {
               onChanged: (value) {
                 appModel.setPlayerUseOpenSLES(value: value);
                 notifier.value = appModel.playerUseOpenSLES;
+              },
+            );
+          },
+        )
+      ],
+    );
+  }
+
+  Widget buildDiagnosticsSwitch() {
+    ValueNotifier<bool> notifier =
+        ValueNotifier<bool>(appModel.playerShowDiagnostics);
+
+    return Row(
+      children: [
+        Expanded(
+          child: Text(t.player_show_diagnostics),
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: notifier,
+          builder: (_, value, __) {
+            return Switch(
+              value: value,
+              onChanged: (value) {
+                appModel.setPlayerShowDiagnostics(value: value);
+                notifier.value = appModel.playerShowDiagnostics;
               },
             );
           },
