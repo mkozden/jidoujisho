@@ -277,7 +277,21 @@ class JidoujishoPlayerController extends ValueNotifier<JidoujishoPlayerValue> {
       position = Duration.zero;
     }
     _update(value.copyWith(position: position, isEnded: false));
-    await player.seek(position);
+
+    // media_kit 1.1.11 runs Player.seek in a newly spawned isolate and
+    // holds the player's lock until it returns. After the app has been in
+    // the background for a while that isolate can stop returning, which
+    // breaks seeking, and every call queued behind it such as pause, until
+    // the app restarts. Setting time-pos seeks on the calling isolate, the
+    // same way play and pause already work.
+    if (player.platform is NativePlayer) {
+      await (player.platform as NativePlayer).setProperty(
+        'time-pos',
+        (position.inMilliseconds / 1000).toStringAsFixed(3),
+      );
+    } else {
+      await player.seek(position);
+    }
   }
 
   /// Go to [milliseconds] from the start.
