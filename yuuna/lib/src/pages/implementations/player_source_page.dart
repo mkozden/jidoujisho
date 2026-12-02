@@ -15,6 +15,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:media_kit_video/media_kit_video.dart'
     show NoVideoControls, SubtitleViewConfiguration, Video;
 import 'package:multi_value_listenable_builder/multi_value_listenable_builder.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_intent/receive_intent.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:spaces/spaces.dart';
@@ -116,6 +117,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     WidgetsBinding.instance.removeObserver(this);
 
+    _debugTimer?.cancel();
     _playerController.dispose();
 
     super.dispose();
@@ -552,6 +554,18 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     _playerController.addListener(listener);
 
+    // Dev builds show what mpv is doing, to track down playback problems.
+    PackageInfo packageInfo = await PackageInfo.fromPlatform();
+    if (packageInfo.packageName.endsWith('.dev') && !_disposed) {
+      _debugTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+        if (_disposed) {
+          return;
+        }
+        String summary = await _playerController.debugSummary();
+        _debugText.value = [summary, ..._debugMarks].join('\n');
+      });
+    }
+
     startHideTimer();
 
     Future.delayed(const Duration(seconds: 3), () {
@@ -560,6 +574,53 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
   }
 
   double _lastAspectRatio = 1;
+
+  Timer? _debugTimer;
+  final ValueNotifier<String> _debugText = ValueNotifier<String>('');
+  final List<String> _debugMarks = [];
+
+  /// Notes how far an action got, for the dev build diagnostics.
+  void _mark(String step) {
+    DateTime now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    _debugMarks.add('${two(now.hour)}:${two(now.minute)}:${two(now.second)} '
+        '$step');
+    if (_debugMarks.length > 5) {
+      _debugMarks.removeAt(0);
+    }
+  }
+
+  /// Diagnostics shown over the player in dev builds.
+  Widget buildDebugOverlay() {
+    return Positioned(
+      top: 0,
+      left: 0,
+      child: IgnorePointer(
+        child: SafeArea(
+          child: ValueListenableBuilder<String>(
+            valueListenable: _debugText,
+            builder: (context, text, _) {
+              if (text.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return Container(
+                color: Colors.black54,
+                padding: const EdgeInsets.all(4),
+                child: Text(
+                  text,
+                  style: const TextStyle(
+                    color: Colors.greenAccent,
+                    fontSize: 10,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
 
   Subtitle? _autoPauseMemory;
   bool _lastPlayingState = true;
@@ -899,6 +960,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
                 ),
         ),
         buildTranscriptCover(),
+        buildDebugOverlay(),
       ],
     );
   }
@@ -992,6 +1054,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
   Future<void> repeatCurrentSubtitle() async {
     Subtitle? nearestSubtitle = getNearestSubtitle();
+    _mark('repeat subtitle: ${nearestSubtitle?.index}');
 
     _listeningSubtitle.value = nearestSubtitle;
 
@@ -1002,6 +1065,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
   }
 
   Future<void> openTranscript() async {
+    _mark('transcript: start');
     clearDictionaryResult();
 
     bool exporting = false;
@@ -1009,8 +1073,10 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
     if (!appModel.isTranscriptPlayerMode) {
       await dialogSmartPause();
     }
+    _mark('transcript: paused');
 
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    _mark('transcript: system UI set');
     await Future.delayed(const Duration(milliseconds: 5), () {});
 
     _transcriptOpenNotifier.value = true;
@@ -1020,6 +1086,7 @@ class _PlayerSourcePageState extends BaseSourcePageState<PlayerSourcePage>
 
     try {
       await appModel.temporarilyDisableStatusBarHiding(action: () async {
+        _mark('transcript: pushing page');
         await Navigator.push(
           context,
           PageRouteBuilder(
